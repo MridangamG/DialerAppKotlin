@@ -1,162 +1,125 @@
 package com.example.dialerapp.viewmodel
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import android.content.ContentResolver
+import android.provider.CallLog
+import android.provider.ContactsContract
+import android.content.Context
+import android.os.Build
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.dialerapp.model.CallState
-import com.example.dialerapp.model.ContactUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import com.example.dialerapp.model.CallLog
-import com.example.dialerapp.model.CallType
 
-class CallViewModel : ViewModel() {
+data class RealCallLog(
+    val id: String,
+    val number: String,
+    val name: String?,
+    val type: Int,
+    val date: Long,
+    val duration: Long
+)
 
-    // ── Call State ───────────────────────────────────────────────────
-    private val _callState = MutableStateFlow<CallState>(CallState.Idle)
-    val callState: StateFlow<CallState> = _callState.asStateFlow()
+data class RealContact(
+    val id: String,
+    val name: String,
+    val phoneNumber: String
+)
 
-    // ── Dialed Number (for dial pad input) ──────────────────────────
+class CallViewModel(application: Application) : AndroidViewModel(application) {
+
     private val _dialedNumber = MutableStateFlow("")
     val dialedNumber: StateFlow<String> = _dialedNumber.asStateFlow()
 
-    // ── Call History ────────────────────────────────────────────────
-    private val _callHistory = MutableStateFlow<List<CallLog>>(emptyList())
-    val callHistory: StateFlow<List<CallLog>> = _callHistory.asStateFlow()
-    private var currentCallType = CallType.OUTGOING
+    private val _callLogs = MutableStateFlow<List<RealCallLog>>(emptyList())
+    val callLogs: StateFlow<List<RealCallLog>> = _callLogs.asStateFlow()
 
-    // ── UI Toggles ──────────────────────────────────────────────────
-    private val _isMuted = MutableStateFlow(false)
-    val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+    private val _contacts = MutableStateFlow<List<RealContact>>(emptyList())
+    val contacts: StateFlow<List<RealContact>> = _contacts.asStateFlow()
 
-    private val _isSpeakerOn = MutableStateFlow(false)
-    val isSpeakerOn: StateFlow<Boolean> = _isSpeakerOn.asStateFlow()
+    // ── Live Call State ─────────────────────────────────────────────
+    private val _isCallActive = MutableStateFlow(false)
+    val isCallActive: StateFlow<Boolean> = _isCallActive.asStateFlow()
 
-    // ── Call Timer (seconds elapsed) ────────────────────────────────
-    private val _callDurationSeconds = MutableStateFlow(0)
-    val callDurationSeconds: StateFlow<Int> = _callDurationSeconds.asStateFlow()
+    private val _activeCallDuration = MutableStateFlow(0)
+    val activeCallDuration: StateFlow<Int> = _activeCallDuration.asStateFlow()
 
     private var timerJob: Job? = null
-    private var simulateJob: Job? = null
+    private var telephonyManager: TelephonyManager? = null
 
-    // ─────────────────────────────────────────────────────────────────
-    // Dial Pad Actions
-    // ─────────────────────────────────────────────────────────────────
+    init {
+        setupTelephonyListener()
+    }
 
-    fun onDigitPressed(digit: String) {
-        if (_dialedNumber.value.length < 15) {
-            _dialedNumber.value += digit
+    private fun setupTelephonyListener() {
+        telephonyManager = getApplication<Application>().getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                telephonyManager?.registerTelephonyCallback(
+                    getApplication<Application>().mainExecutor,
+                    object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                        override fun onCallStateChanged(state: Int) {
+                            handleCallState(state)
+                        }
+                    }
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                telephonyManager?.listen(object : PhoneStateListener() {
+                    @Deprecated("Deprecated in Java", ReplaceWith("handleCallState(state)"))
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                        handleCallState(state)
+                    }
+                }, PhoneStateListener.LISTEN_CALL_STATE)
+            }
+        } catch (e: SecurityException) {
+            // Missing READ_PHONE_STATE permission
+            e.printStackTrace()
         }
     }
 
-    fun onBackspace() {
-        _dialedNumber.value = _dialedNumber.value.dropLast(1)
-    }
-
-    fun clearNumber() {
-        _dialedNumber.value = ""
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    // Outgoing Call
-    // ─────────────────────────────────────────────────────────────────
-
-    fun initiateCall() {
-        val number = _dialedNumber.value
-        if (number.isBlank()) return
-
-        currentCallType = CallType.OUTGOING
-        _callState.value = CallState.Calling(number)
-
-        // Simulate: auto-end after 10 s if the call is still in "Calling" state
-        simulateJob?.cancel()
-        simulateJob = viewModelScope.launch {
-            delay(10_000)
-            if (_callState.value is CallState.Calling) {
-                logCurrentCall(CallType.OUTGOING, 0)
-                _callState.value = CallState.Ended
-                delay(2_000)
-                resetToIdle()
+    fun handleCallState(state: Int) {
+        when (state) {
+            TelephonyManager.CALL_STATE_OFFHOOK -> {
+                if (!_isCallActive.value) {
+                    _isCallActive.value = true
+                    startTimer()
+                }
+            }
+            TelephonyManager.CALL_STATE_IDLE -> {
+                if (_isCallActive.value) {
+                    _isCallActive.value = false
+                    stopTimer()
+                    // Allow system database time to commit before refreshing logs
+                    viewModelScope.launch {
+                        delay(2000)
+                        loadCallLogs()
+                    }
+                }
+            }
+            TelephonyManager.CALL_STATE_RINGING -> {
+                // Tracking ringing state isn't strictly necessary for the timer, 
+                // but we could track it if needed.
             }
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────
-    // Incoming Call (simulated)
-    // ─────────────────────────────────────────────────────────────────
-
-    fun simulateIncomingCall() {
-        if (_callState.value != CallState.Idle) return
-
-        currentCallType = CallType.INCOMING
-        simulateJob?.cancel()
-        simulateJob = viewModelScope.launch {
-            delay(1_500) // short delay to feel realistic
-            val (number, name) = ContactUtils.getRandomCaller()
-            _callState.value = CallState.Ringing(number, name)
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    // Accept / Reject / End
-    // ─────────────────────────────────────────────────────────────────
-
-    fun acceptCall() {
-        val current = _callState.value
-        if (current is CallState.Ringing) {
-            _callState.value = CallState.Active(current.number, current.contactName)
-            startTimer()
-        }
-    }
-
-    fun rejectCall() {
-        simulateJob?.cancel()
-        logCurrentCall(CallType.MISSED, 0)
-        _callState.value = CallState.Ended
-        viewModelScope.launch {
-            delay(1_500)
-            resetToIdle()
-        }
-    }
-
-    fun endCall() {
-        simulateJob?.cancel()
-        stopTimer()
-        val type = if (_callState.value is CallState.Ringing) CallType.MISSED else currentCallType
-        logCurrentCall(type, _callDurationSeconds.value)
-        _callState.value = CallState.Ended
-        viewModelScope.launch {
-            delay(1_500)
-            resetToIdle()
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    // Mute / Speaker Toggles
-    // ─────────────────────────────────────────────────────────────────
-
-    fun toggleMute() {
-        _isMuted.value = !_isMuted.value
-    }
-
-    fun toggleSpeaker() {
-        _isSpeakerOn.value = !_isSpeakerOn.value
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    // Timer
-    // ─────────────────────────────────────────────────────────────────
-
     private fun startTimer() {
-        _callDurationSeconds.value = 0
+        _activeCallDuration.value = 0
         timerJob?.cancel()
-        timerJob = viewModelScope.launch {
+        timerJob = viewModelScope.launch(Dispatchers.Main) {
             while (true) {
-                delay(1_000)
-                _callDurationSeconds.value += 1
+                delay(1000)
+                _activeCallDuration.value += 1
             }
         }
     }
@@ -165,39 +128,105 @@ class CallViewModel : ViewModel() {
         timerJob?.cancel()
     }
 
-    // ─────────────────────────────────────────────────────────────────
-    // Helpers
-    // ─────────────────────────────────────────────────────────────────
-
-    private fun resetToIdle() {
-        _callState.value = CallState.Idle
-        _isMuted.value = false
-        _isSpeakerOn.value = false
-        _callDurationSeconds.value = 0
-        clearNumber()
+    // ── Dialpad Actions ─────────────────────────────────────────────
+    fun onDigitPressed(digit: String) {
+        if (_dialedNumber.value.length < 15) {
+            _dialedNumber.value += digit
+        }
     }
 
-    private fun logCurrentCall(type: CallType, duration: Int) {
-        val current = _callState.value
-        val number = when (current) {
-            is CallState.Calling -> current.number
-            is CallState.Ringing -> current.number
-            is CallState.Active -> current.number
-            else -> _dialedNumber.value
+    fun onBackspace() {
+        if (_dialedNumber.value.isNotEmpty()) {
+            _dialedNumber.value = _dialedNumber.value.dropLast(1)
         }
-        if (number.isBlank()) return
-        val name = when (current) {
-            is CallState.Ringing -> current.contactName
-            is CallState.Active -> current.contactName
-            else -> ContactUtils.getContactName(number)
-        }
-        val log = CallLog(number = number, contactName = name, type = type, durationSeconds = duration)
-        _callHistory.value = listOf(log) + _callHistory.value
     }
 
-    override fun onCleared() {
-        super.onCleared()
-        timerJob?.cancel()
-        simulateJob?.cancel()
+    fun clearNumber() {
+        _dialedNumber.value = ""
+    }
+
+    fun setNumber(number: String) {
+        _dialedNumber.value = number
+    }
+
+    // ── Data Loading ───────────────────────────────────────────────
+    fun loadCallLogs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = mutableListOf<RealCallLog>()
+            try {
+                val resolver: ContentResolver = getApplication<Application>().contentResolver
+                val cursor = resolver.query(
+                    CallLog.Calls.CONTENT_URI,
+                    arrayOf(CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION),
+                    null, null, "${CallLog.Calls.DATE} DESC"
+                )
+                
+                cursor?.use {
+                    val idIdx = it.getColumnIndex(CallLog.Calls._ID)
+                    val numberIdx = it.getColumnIndex(CallLog.Calls.NUMBER)
+                    val nameIdx = it.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                    val typeIdx = it.getColumnIndex(CallLog.Calls.TYPE)
+                    val dateIdx = it.getColumnIndex(CallLog.Calls.DATE)
+                    val durationIdx = it.getColumnIndex(CallLog.Calls.DURATION)
+                    
+                    while (it.moveToNext()) {
+                        list.add(
+                            RealCallLog(
+                                id = if (idIdx != -1) it.getString(idIdx) ?: "" else "",
+                                number = if (numberIdx != -1) it.getString(numberIdx) ?: "" else "",
+                                name = if (nameIdx != -1) it.getString(nameIdx) else null,
+                                type = if (typeIdx != -1) it.getInt(typeIdx) else 0,
+                                date = if (dateIdx != -1) it.getLong(dateIdx) else 0L,
+                                duration = if (durationIdx != -1) it.getLong(durationIdx) else 0L
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                // Permission not granted or query failed
+                e.printStackTrace()
+            }
+            _callLogs.value = list
+        }
+    }
+
+    fun loadContacts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = mutableListOf<RealContact>()
+            try {
+                val resolver: ContentResolver = getApplication<Application>().contentResolver
+                val cursor = resolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(ContactsContract.CommonDataKinds.Phone._ID, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+                    null, null, "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                )
+                
+                cursor?.use {
+                    val idIdx = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone._ID)
+                    val nameIdx = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                    val numberIdx = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    
+                    val addedNumbers = mutableSetOf<String>()
+                    while (it.moveToNext()) {
+                        val numRaw = if (numberIdx != -1) it.getString(numberIdx) else continue
+                        val num = numRaw?.replace(" ", "")?.replace("-", "") ?: continue
+                        if (num.isNotBlank() && !addedNumbers.contains(num)) {
+                            list.add(
+                                RealContact(
+                                    id = if (idIdx != -1) it.getString(idIdx) ?: "" else "",
+                                    name = if (nameIdx != -1) it.getString(nameIdx) ?: "" else "",
+                                    phoneNumber = num
+                                )
+                            )
+                            addedNumbers.add(num)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // Permission not granted
+                e.printStackTrace()
+            }
+            _contacts.value = list
+        }
     }
 }
